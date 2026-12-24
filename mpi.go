@@ -15,12 +15,68 @@
 package mpi
 
 /*
+#include <stdint.h>
 #include "mpi.h"
+
+// The functions below finish with every Go pointer they are given before they
+// return, and never call back into Go, so their arguments need not escape to
+// the heap. Do NOT add nonblocking calls (MPI_Isend, MPI_Irecv, ...) here: MPI
+// keeps those buffers after the call returns, and the compiler cannot check it.
+// Keep both directives: as of Go 1.27, noescape has no effect on its own.
+#cgo noescape MPI_Send
+#cgo nocallback MPI_Send
+#cgo noescape MPI_Recv
+#cgo nocallback MPI_Recv
+#cgo noescape MPI_Mrecv
+#cgo nocallback MPI_Mrecv
+#cgo noescape MPI_Mprobe
+#cgo nocallback MPI_Mprobe
+#cgo noescape MPI_Probe
+#cgo nocallback MPI_Probe
+#cgo noescape MPI_Iprobe
+#cgo nocallback MPI_Iprobe
+#cgo noescape MPI_Get_count
+#cgo nocallback MPI_Get_count
+#cgo noescape MPI_Comm_rank
+#cgo nocallback MPI_Comm_rank
+#cgo noescape MPI_Comm_size
+#cgo nocallback MPI_Comm_size
+#cgo noescape MPI_Bcast
+#cgo nocallback MPI_Bcast
+#cgo noescape MPI_Reduce
+#cgo nocallback MPI_Reduce
+#cgo noescape MPI_Allreduce
+#cgo nocallback MPI_Allreduce
 
 MPI_Comm     World     = MPI_COMM_WORLD;
 MPI_Status*  StIgnore  = MPI_STATUS_IGNORE;
 
 #define DOUBLE_COMPLEX double complex
+
+// MPI_Comm_get_attr yields a pointer to an int for predefined attributes, but
+// the stored value itself for user-defined ones. Only the former may be
+// dereferenced.
+static int getAttr(MPI_Comm comm, int key, intptr_t *val, int *found) {
+	void *p = NULL;
+	int rc = MPI_Comm_get_attr(comm, key, &p, found);
+	if (rc != MPI_SUCCESS || !*found) {
+		return rc;
+	}
+	switch (key) {
+	case MPI_TAG_UB:
+	case MPI_HOST:
+	case MPI_IO:
+	case MPI_WTIME_IS_GLOBAL:
+	case MPI_UNIVERSE_SIZE:
+	case MPI_LASTUSEDCODE:
+	case MPI_APPNUM:
+		*val = *(int *)p;
+		break;
+	default:
+		*val = (intptr_t)p;
+	}
+	return rc;
+}
 */
 import "C"
 
@@ -97,25 +153,29 @@ func (o *Communicator) Mrecv[T goTypes](fromID int, tag int) ([]T, Status) {
 
 // Attr retrieves a communicator attribute by key. It returns the attribute
 // value, a boolean indicating whether the attribute was set, and any error.
+// For user-defined attributes, the value is the stored pointer-sized word.
 func (o *Communicator) Attr(attribute int) (int, bool, error) {
-	var n int
+	var n C.intptr_t
 	var found C.int
 
-	x := C.MPI_Comm_get_attr(o.comm, C.int(attribute), unsafe.Pointer(&n), &found)
+	x := C.getAttr(o.comm, C.int(attribute), &n, &found)
 	if x != C.MPI_SUCCESS {
 		return int(n), int(found) == 1, fmt.Errorf("GetAttr returned error %d", x)
 	}
 	return int(n), int(found) == 1, nil
 }
 
-// MaxTag returns the maximum tag value supported by this communicator.
+// MaxTag returns the maximum tag value supported by this communicator. MPI sets
+// one limit for all communicators and attaches it only to the world
+// communicator, so the lookup always goes there.
 func (o *Communicator) MaxTag() (int, error) {
-	x, found, err := o.Attr(C.MPI_TAG_UB)
-	if !found {
-		return -1, fmt.Errorf("no max tag value found")
-	}
+	world := Communicator{comm: C.World}
+	x, found, err := world.Attr(C.MPI_TAG_UB)
 	if err != nil {
 		return -1, err
+	}
+	if !found {
+		return -1, fmt.Errorf("no max tag value found")
 	}
 	return x, nil
 }
@@ -219,9 +279,8 @@ func (m *MPI) WorldTime() float64 {
 // Communicator wraps an MPI communicator and its associated process group.
 // Use NewCommunicator to obtain one.
 type Communicator struct {
-	comm   C.MPI_Comm
-	group  C.MPI_Group
-	maxTag int
+	comm  C.MPI_Comm
+	group C.MPI_Group
 }
 
 // NewCommunicator creates a communicator containing the processes identified
@@ -231,11 +290,6 @@ func (m *MPI) NewCommunicator(ranks []int) *Communicator {
 	if len(ranks) == 0 {
 		o.comm = C.World
 		C.MPI_Comm_group(C.World, &o.group)
-		maxtag, err := o.MaxTag()
-		if err != nil {
-			panic(err)
-		}
-		o.maxTag = maxtag
 		return &o
 	}
 	rs := make([]int32, len(ranks))

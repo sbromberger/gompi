@@ -517,6 +517,34 @@ func TestMPI(t *testing.T) {
 	})
 	A.Barrier()
 
+	t.Run("MaxTag", func(t *testing.T) {
+		tag, err := m.NewCommunicator(nil).MaxTag()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// A was built from a rank list, and must report the same limit.
+		if sub, err := A.MaxTag(); err != nil || sub != tag {
+			t.Errorf("rank-list communicator: got %d, %v, want %d", sub, err, tag)
+		}
+		// The MPI standard guarantees at least 32767, and tags are C ints.
+		if tag < 32767 || tag > math.MaxInt32 {
+			t.Errorf("got %d, want a value in [32767, %d]", tag, math.MaxInt32)
+		}
+		// Every rank must report the same value.
+		in := []int64{int64(tag)}
+		lo, hi := make([]int64, 1), make([]int64, 1)
+		if err := A.Allreduce(lo, in, OpMin); err != nil {
+			t.Fatal(err)
+		}
+		if err := A.Allreduce(hi, in, OpMax); err != nil {
+			t.Fatal(err)
+		}
+		if lo[0] != hi[0] {
+			t.Errorf("ranks disagree: min %d, max %d", lo[0], hi[0])
+		}
+	})
+	A.Barrier()
+
 	t.Run("WorldTime", func(t *testing.T) {
 		t1 := m.WorldTime()
 		t2 := m.WorldTime()
