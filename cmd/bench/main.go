@@ -86,7 +86,7 @@ func main() {
 			o.Send(buf, peer, 1)
 		}
 	})
-	run("Allreduce 8B", n, func() { o.Allreduce(out, in, mpi.OpSum) })
+	run("Allreduce 8B", n, func() { o.Allreduce(out, in, mpi.OpSum) }) //nolint:errcheck // benchmark; OpSum is valid for this type
 	run("Bcast 8B", n, func() { o.Bcast(buf, 0) })
 	run("Iprobe (no message)", n, func() { o.Iprobe(peer, 99) })
 	run("Rank", n*5, func() { sinkI += o.Rank() })

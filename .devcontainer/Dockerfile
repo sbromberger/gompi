@@ -1,6 +1,6 @@
 # FROM mcr.microsoft.com/devcontainers/cpp:1-ubuntu-24.04
 # FROM mcr.microsoft.com/devcontainers/go
-FROM golang:tip-trixie
+FROM golang:1.27-trixie
 
 # ARG REINSTALL_CMAKE_VERSION_FROM_SOURCE="none"
 
@@ -21,6 +21,7 @@ WORKDIR /tmp/osu-micro-benchmarks-7.5.1
 RUN ./configure CC=/usr/bin/mpicc CXX=/usr/bin/mpicxx
 RUN make && make install
 RUN go install golang.org/x/tools/cmd/stringer@latest
+RUN go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 RUN go install github.com/go-delve/delve/cmd/dlv@latest
 
 RUN useradd -m -s /bin/bash vscode

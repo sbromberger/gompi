@@ -6,6 +6,7 @@ package mpi
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -362,6 +363,47 @@ func allreduce(A *Communicator) func(*testing.T) {
 	}
 }
 
+// panicText returns what f panics with, as text, or "" if it does not panic.
+func panicText(f func()) (s string) {
+	defer func() {
+		if p := recover(); p != nil {
+			s = fmt.Sprint(p)
+		}
+	}()
+	f()
+	return ""
+}
+
+// panics reports whether f panics.
+func panics(f func()) bool { return panicText(f) != "" }
+
+func TestCCount(t *testing.T) {
+	for _, n := range []int{0, 1, maxCount} {
+		if got := int(cCount(n)); got != n {
+			t.Errorf("cCount(%d) = %d", n, got)
+		}
+	}
+	// 1<<32 + 5 would wrap around to 5.
+	for _, n := range []int{maxCount + 1, 1 << 32, 1<<32 + 5} {
+		if !panics(func() { cCount(n) }) {
+			t.Errorf("cCount(%d) did not panic", n)
+		}
+	}
+}
+
+// TestReduceDataTypes checks that only bytes change type in a reduction.
+func TestReduceDataTypes(t *testing.T) {
+	for i := range mpiDataTypes {
+		differs := mpiDataTypes[i] != reduceDataTypes[i]
+		if want := dataType(i) == dtByte; differs != want {
+			t.Errorf("dataType %d: differs = %t, want %t", i, differs, want)
+		}
+	}
+	if dt, _ := getDataTypeAndValidate[byte](OpSum); dt != reduceDataTypes[dtByte] {
+		t.Error("reductions do not use reduceDataTypes")
+	}
+}
+
 func TestMPI(t *testing.T) {
 	m, _ := Start()
 	defer m.Stop()
@@ -376,6 +418,67 @@ func TestMPI(t *testing.T) {
 	t.Run("Reduce", reduce(A))
 	A.Barrier()
 	t.Run("Allreduce", allreduce(A))
+	A.Barrier()
+
+	t.Run("Reduce with nil dest off root", func(t *testing.T) {
+		for root := range A.Size() {
+			var dest []int64
+			if A.Rank() == root {
+				dest = make([]int64, 3)
+			}
+			if err := A.Reduce(dest, []int64{1, 2, 3}, OpSum, root); err != nil {
+				t.Errorf("root %d: unexpected error: %v", root, err)
+			}
+			if want := []int64{4, 8, 12}; A.Rank() == root && !slicesEqual(dest, want) {
+				t.Errorf("root %d: got %v, want %v", root, dest, want)
+			}
+		}
+	})
+	A.Barrier()
+
+	// A length error on one rank can leave the others waiting, so check it on a
+	// communicator that holds only rank 0. Every rank must help create it.
+	self := m.NewCommunicator([]int{0})
+	t.Run("mismatched lengths", func(t *testing.T) {
+		if m.WorldRank() != 0 {
+			return
+		}
+		backing := []int64{1, 777, 888, 999}
+		for _, n := range [][2]int{{4, 1}, {1, 4}, {0, 4}, {4, 0}} { // len(dest), len(orig)
+			dest, orig := make([]int64, n[0]), backing[:n[1]]
+			if err := self.Allreduce(dest, orig, OpSum); err == nil {
+				t.Errorf("Allreduce with dest %d, orig %d: no error, dest = %v", n[0], n[1], dest)
+			}
+			if err := self.Reduce(dest, orig, OpSum, 0); err == nil {
+				t.Errorf("Reduce with dest %d, orig %d: no error, dest = %v", n[0], n[1], dest)
+			}
+		}
+	})
+	A.Barrier()
+
+	t.Run("too many elements", func(t *testing.T) {
+		if m.WorldRank() != 0 {
+			return
+		}
+		// Never written to, so it takes address space but almost no memory.
+		big := make([]byte, maxCount+1)
+		for name, call := range map[string]func(){
+			"Send":         func() { self.Send(big, 0, 8) },
+			"RecvPrealloc": func() { self.RecvPrealloc(big, 0, 8) },
+			"Bcast":        func() { self.Bcast(big, 0) },
+			"Matched":      func() { new(MatchedMessage).RecvPrealloc(big) },
+		} {
+			if !panics(call) {
+				t.Errorf("%s: no panic", name)
+			}
+		}
+		if err := self.Reduce(big, big, OpBor, 0); err == nil {
+			t.Error("Reduce: no error")
+		}
+		if err := self.Allreduce(big, big, OpBor); err == nil {
+			t.Error("Allreduce: no error")
+		}
+	})
 	A.Barrier()
 
 	t.Run("SendFloat64s/RecvFloat64s", func(t *testing.T) {
@@ -503,6 +606,40 @@ func TestMPI(t *testing.T) {
 	})
 	A.Barrier()
 
+	t.Run("IsMember and Free", func(t *testing.T) {
+		c := m.NewCommunicator([]int{0, 2})
+		want := m.WorldRank() == 0 || m.WorldRank() == 2
+		if got := c.IsMember(); got != want {
+			t.Fatalf("IsMember: got %t, want %t", got, want)
+		}
+		if want {
+			sum := make([]int64, 1)
+			if err := c.Allreduce(sum, []int64{int64(m.WorldRank())}, OpSum); err != nil || sum[0] != 2 {
+				t.Errorf("Allreduce: got %d, %v, want 2", sum[0], err)
+			}
+		}
+		c.Free() // does nothing for non-members
+		if c.IsMember() {
+			t.Error("IsMember after Free: got true")
+		}
+		c.Free() // a second call does nothing
+
+		w := m.NewCommunicator(nil)
+		w.Free() // the world communicator cannot be freed
+		if !w.IsMember() || w.Size() != m.WorldSize() {
+			t.Error("the world communicator is unusable after Free")
+		}
+	})
+	A.Barrier()
+
+	t.Run("Free releases resources", func(t *testing.T) {
+		// Open MPI aborts the job at about 65,000 live communicators.
+		for range 70_000 {
+			m.NewCommunicator([]int{0, 1}).Free()
+		}
+	})
+	A.Barrier()
+
 	t.Run("WorldRank", func(t *testing.T) {
 		if m.WorldRank() != int(A.Rank()) {
 			t.Errorf("got %d, want %d", m.WorldRank(), A.Rank())
@@ -554,6 +691,34 @@ func TestMPI(t *testing.T) {
 	})
 	A.Barrier()
 
+	t.Run("Recv of a partial element", func(t *testing.T) {
+		const want = "is not a whole number of int32"
+		switch A.Rank() {
+		case 0:
+			A.Send([]byte{1, 2, 3}, 1, 9)
+			A.Send([]byte{4, 5, 6}, 1, 9)
+		case 1:
+			if n := A.Probe(0, 9).Count[int32](); n != -1 {
+				t.Errorf("Count: got %d, want -1", n)
+			}
+			if msg := panicText(func() { A.Recv[int32](0, 9) }); !strings.Contains(msg, want) {
+				t.Errorf("Recv: panic text %q, want %q", msg, want)
+			}
+			// The message must still be there to receive.
+			if b, _ := A.Recv[byte](0, 9); !slicesEqual(b, []byte{1, 2, 3}) {
+				t.Errorf("Recv: got %v, want [1 2 3]", b)
+			}
+			m := A.Mprobe(0, 9)
+			if msg := panicText(func() { m.Recv[int32]() }); !strings.Contains(msg, want) {
+				t.Errorf("matched Recv: panic text %q, want %q", msg, want)
+			}
+			if b, _ := m.Recv[byte](); !slicesEqual(b, []byte{4, 5, 6}) {
+				t.Errorf("matched Recv: got %v, want [4 5 6]", b)
+			}
+		}
+	})
+	A.Barrier()
+
 	t.Run("Mrecv", func(t *testing.T) {
 		if A.Rank() == 0 {
 			s := []float64{1, 2, 3, 4}
@@ -570,4 +735,17 @@ func TestMPI(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRestart must stay last: MPI cannot be used in this process afterward.
+func TestRestart(t *testing.T) {
+	if m, err := Start(); err == nil { // TestMPI was filtered out
+		m.Stop()
+	}
+	if _, err := Start(); err == nil {
+		t.Error("Start after Stop: no error")
+	}
+	if _, err := StartThreaded(); err == nil {
+		t.Error("StartThreaded after Stop: no error")
+	}
 }
