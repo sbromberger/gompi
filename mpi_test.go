@@ -606,6 +606,40 @@ func TestMPI(t *testing.T) {
 	})
 	A.Barrier()
 
+	t.Run("IsMember and Free", func(t *testing.T) {
+		c := m.NewCommunicator([]int{0, 2})
+		want := m.WorldRank() == 0 || m.WorldRank() == 2
+		if got := c.IsMember(); got != want {
+			t.Fatalf("IsMember: got %t, want %t", got, want)
+		}
+		if want {
+			sum := make([]int64, 1)
+			if err := c.Allreduce(sum, []int64{int64(m.WorldRank())}, OpSum); err != nil || sum[0] != 2 {
+				t.Errorf("Allreduce: got %d, %v, want 2", sum[0], err)
+			}
+		}
+		c.Free() // does nothing for non-members
+		if c.IsMember() {
+			t.Error("IsMember after Free: got true")
+		}
+		c.Free() // a second call does nothing
+
+		w := m.NewCommunicator(nil)
+		w.Free() // the world communicator cannot be freed
+		if !w.IsMember() || w.Size() != m.WorldSize() {
+			t.Error("the world communicator is unusable after Free")
+		}
+	})
+	A.Barrier()
+
+	t.Run("Free releases resources", func(t *testing.T) {
+		// Open MPI aborts the job at about 65,000 live communicators.
+		for range 70_000 {
+			m.NewCommunicator([]int{0, 1}).Free()
+		}
+	})
+	A.Barrier()
+
 	t.Run("WorldRank", func(t *testing.T) {
 		if m.WorldRank() != int(A.Rank()) {
 			t.Errorf("got %d, want %d", m.WorldRank(), A.Rank())

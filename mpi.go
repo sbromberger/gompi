@@ -52,6 +52,7 @@ package mpi
 #cgo nocallback MPI_Allreduce
 
 MPI_Comm     World     = MPI_COMM_WORLD;
+MPI_Comm     CommNull  = MPI_COMM_NULL;
 MPI_Status*  StIgnore  = MPI_STATUS_IGNORE;
 
 #define DOUBLE_COMPLEX double complex
@@ -331,20 +332,22 @@ func (m *MPI) WorldTime() float64 {
 	return float64(C.MPI_Wtime())
 }
 
-// Communicator wraps an MPI communicator and its associated process group.
-// Use NewCommunicator to obtain one.
+// Communicator wraps an MPI communicator. Use NewCommunicator to obtain one.
 type Communicator struct {
-	comm  C.MPI_Comm
-	group C.MPI_Group
+	comm C.MPI_Comm
 }
 
 // NewCommunicator creates a communicator containing the processes identified
 // by ranks. If ranks is nil or empty, the world communicator is returned.
+//
+// Every process must call it with the same ranks, including those not listed.
+// They get a communicator they are not a member of: IsMember returns false, and
+// only IsMember and Free may be called on it. MPI can hold a limited number of
+// communicators, so call Free on those no longer needed.
 func (m *MPI) NewCommunicator(ranks []int) *Communicator {
 	var o Communicator
 	if len(ranks) == 0 {
 		o.comm = C.World
-		C.MPI_Comm_group(C.World, &o.group)
 		return &o
 	}
 	rs := make([]int32, len(ranks))
@@ -353,11 +356,29 @@ func (m *MPI) NewCommunicator(ranks []int) *Communicator {
 	}
 	n := C.int(len(ranks))
 	r := (*C.int)(unsafe.Pointer(unsafe.SliceData(rs)))
-	var wgroup C.MPI_Group
+	var wgroup, group C.MPI_Group
 	C.MPI_Comm_group(C.World, &wgroup)
-	C.MPI_Group_incl(wgroup, n, r, &o.group)
-	C.MPI_Comm_create(C.World, o.group, &o.comm)
+	C.MPI_Group_incl(wgroup, n, r, &group)
+	C.MPI_Comm_create(C.World, group, &o.comm)
+	C.MPI_Group_free(&group)
+	C.MPI_Group_free(&wgroup)
 	return &o
+}
+
+// IsMember reports whether this process belongs to the communicator. It returns
+// false after Free, except for the world communicator.
+func (o *Communicator) IsMember() bool {
+	return o.comm != C.CommNull
+}
+
+// Free releases the communicator, which must not be used afterward. Every member
+// must call it, before MPI is stopped. It does nothing for the world
+// communicator, for processes that are not members, or if called again.
+func (o *Communicator) Free() {
+	if o.comm == C.World || !o.IsMember() {
+		return
+	}
+	C.MPI_Comm_free(&o.comm) // sets o.comm to MPI_COMM_NULL
 }
 
 // SplitType splits the communicator using MPI_Comm_split_type.
