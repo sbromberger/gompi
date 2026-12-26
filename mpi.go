@@ -119,8 +119,8 @@ const (
 	CommTypeShared = C.MPI_COMM_TYPE_SHARED
 )
 
-// Status holds the result of a completed MPI operation, including the source,
-// tag, error code, and element count of the received message.
+// Status describes a message that was received or probed: its source, tag, and
+// element count.
 type Status struct {
 	mpiStatus C.MPI_Status
 }
@@ -138,7 +138,9 @@ func (m *MatchedMessage) Source() int { return m.status.Source() }
 // Tag returns the tag of this message.
 func (m *MatchedMessage) Tag() int { return m.status.Tag() }
 
-// Error returns the error code from the probe that claimed this message.
+// Error always returns 0 (MPI_SUCCESS).
+//
+// Deprecated: see Status.Error.
 func (m *MatchedMessage) Error() int { return m.status.Error() }
 
 // Count returns the number of elements of type T in this message, or -1 if the
@@ -235,9 +237,13 @@ func makeBuf[T goTypes](s Status) []T {
 	return make([]T, n)
 }
 
-// Error returns the error code associated with this Status.
+// Error always returns 0 (MPI_SUCCESS).
+//
+// Deprecated: there is no error to report. MPI aborts the job if a receive or
+// probe fails, so a Status always describes a success, and MPI does not set the
+// status's error field for those calls.
 func (s Status) Error() int {
-	return int(s.mpiStatus.MPI_ERROR)
+	return C.MPI_SUCCESS
 }
 
 // Source returns the rank of the processor that sent the message described
@@ -279,13 +285,20 @@ func canStart() error {
 
 // Start initialises MPI and returns a session token. It returns an error if
 // MPI is already initialised, or was finalised earlier: MPI can be started only
-// once per process. MPI's default error handler
-// (MPI_ERRORS_ARE_FATAL) will abort the process on any subsequent MPI failure.
+// once per process. MPI's default error handler (MPI_ERRORS_ARE_FATAL) will
+// abort the process on any subsequent MPI failure.
+//
+// Any goroutine may call MPI, but only one at a time; use StartThreaded for
+// concurrent calls. Start asks MPI for MPI_THREAD_SERIALIZED, because Go can move
+// even a single goroutine between threads. It still succeeds if MPI offers less;
+// in that case, call runtime.LockOSThread before Start and make every MPI call
+// from that goroutine.
 func Start() (*MPI, error) {
 	if err := canStart(); err != nil {
 		return nil, err
 	}
-	C.MPI_Init(nil, nil)
+	var got C.int
+	C.MPI_Init_thread(nil, nil, C.MPI_THREAD_SERIALIZED, &got)
 	return &MPI{}, nil
 }
 
