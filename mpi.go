@@ -11,7 +11,10 @@
 // for distributed parallel computation. It supports point-to-point messaging,
 // collective operations (broadcast, reduce, allreduce), and communicator
 // management.
-
+//
+// MPI counts elements with a C int, so a single call can carry at most
+// math.MaxInt32 of them. Reduce and Allreduce return an error for longer
+// slices; the other calls, which return no error, panic.
 package mpi
 
 /*
@@ -82,8 +85,26 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 )
+
+// maxCount is the most elements one MPI call can take: its counts are C ints.
+const maxCount = math.MaxInt32
+
+// cCount converts a slice length to an MPI count. It panics if n is over
+// maxCount, because a plain conversion would silently pass the wrong length.
+func cCount(n int) C.int {
+	if n > maxCount {
+		panicCount(n)
+	}
+	return C.int(n)
+}
+
+// panicCount is separate to keep cCount cheap enough to inline.
+func panicCount(n int) {
+	panic(fmt.Sprintf("mpi: %d elements is over the limit of %d per call", n, maxCount))
+}
 
 // AnySource and AnyTag are wildcard values for use in receive operations.
 const (
@@ -125,7 +146,7 @@ func (m *MatchedMessage) Count[T goTypes]() int { return m.status.Count[T]() }
 // This is a pointer receiver because MPI_Mrecv modifies the message handle.
 func (m *MatchedMessage) RecvPrealloc[T goTypes](buf []T) Status {
 	var s Status
-	C.MPI_Mrecv(unsafe.Pointer(unsafe.SliceData(buf)), C.int(len(buf)), dataTypeOf[T](), &m.msg, &s.mpiStatus)
+	C.MPI_Mrecv(unsafe.Pointer(unsafe.SliceData(buf)), cCount(len(buf)), dataTypeOf[T](), &m.msg, &s.mpiStatus)
 	return s
 }
 
@@ -336,7 +357,7 @@ func (o *Communicator) Barrier() {
 // communicator. All processes must call Bcast with the same root and a
 // slice of the same length.
 func (o *Communicator) Bcast[T goTypes](x []T, root int) {
-	C.MPI_Bcast(unsafe.Pointer(unsafe.SliceData(x)), C.int(len(x)), dataTypeOf[T](), C.int(root), o.comm)
+	C.MPI_Bcast(unsafe.Pointer(unsafe.SliceData(x)), cCount(len(x)), dataTypeOf[T](), C.int(root), o.comm)
 }
 
 // Reduce applies op to orig across all processes and writes the result
@@ -344,8 +365,8 @@ func (o *Communicator) Bcast[T goTypes](x []T, root int) {
 // process. dest is used only on root, where it must have the same length as
 // orig and be a different slice; other processes may pass nil.
 //
-// Returns an error if op is not valid for the data type, or if root's dest has
-// the wrong length. A process that returns an error takes no part in the
+// Returns an error if op is not valid for the data type, if root's dest has
+// the wrong length, or if orig has more than math.MaxInt32 elements. A process that returns an error takes no part in the
 // reduction, which can leave the others waiting for it.
 func (o *Communicator) Reduce[T goTypes](dest, orig []T, op Op, root int) error {
 	c_datatype, valid_for_op := getDataTypeAndValidate[T](op)
@@ -356,6 +377,9 @@ func (o *Communicator) Reduce[T goTypes](dest, orig []T, op Op, root int) error 
 	if len(dest) != len(orig) && o.Rank() == root {
 		return fmt.Errorf("Reduce: dest has length %d, orig has length %d", len(dest), len(orig))
 	}
+	if len(orig) > maxCount {
+		return fmt.Errorf("Reduce: %d elements is over the limit of %d per call", len(orig), maxCount)
+	}
 	C.MPI_Reduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(orig)), c_datatype, ops[op], C.int(root), o.comm)
 	return nil
 }
@@ -364,8 +388,8 @@ func (o *Communicator) Reduce[T goTypes](dest, orig []T, op Op, root int) error 
 // into dest on every process. dest and orig must be different slices of the
 // same length, and that length must be the same on every process.
 //
-// Returns an error if op is not valid for the data type, or if the lengths of
-// dest and orig differ. A process that returns an error takes no part in the
+// Returns an error if op is not valid for the data type, if the lengths of dest
+// and orig differ, or if they are over math.MaxInt32. A process that returns an error takes no part in the
 // reduction, which can leave the others waiting for it.
 func (o *Communicator) Allreduce[T goTypes](dest, orig []T, op Op) error {
 	c_datatype, valid_for_op := getDataTypeAndValidate[T](op)
@@ -375,20 +399,23 @@ func (o *Communicator) Allreduce[T goTypes](dest, orig []T, op Op) error {
 	if len(dest) != len(orig) {
 		return fmt.Errorf("Allreduce: dest has length %d, orig has length %d", len(dest), len(orig))
 	}
+	if len(orig) > maxCount {
+		return fmt.Errorf("Allreduce: %d elements is over the limit of %d per call", len(orig), maxCount)
+	}
 	C.MPI_Allreduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(orig)), c_datatype, ops[op], o.comm)
 	return nil
 }
 
 // Send sends vals to processor toID with the given tag.
 func (o *Communicator) Send[T goTypes](vals []T, toID int, tag int) {
-	C.MPI_Send(unsafe.Pointer(unsafe.SliceData(vals)), C.int(len(vals)), dataTypeOf[T](), C.int(toID), C.int(tag), o.comm)
+	C.MPI_Send(unsafe.Pointer(unsafe.SliceData(vals)), cCount(len(vals)), dataTypeOf[T](), C.int(toID), C.int(tag), o.comm)
 }
 
 // RecvPrealloc receives into the preallocated slice vals from processor
 // fromID with the given tag, and returns the resulting Status.
 func (o *Communicator) RecvPrealloc[T goTypes](vals []T, fromID int, tag int) Status {
 	status := Status{}
-	C.MPI_Recv(unsafe.Pointer(unsafe.SliceData(vals)), C.int(len(vals)), dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &status.mpiStatus)
+	C.MPI_Recv(unsafe.Pointer(unsafe.SliceData(vals)), cCount(len(vals)), dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &status.mpiStatus)
 	return status
 }
 

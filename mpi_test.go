@@ -362,6 +362,27 @@ func allreduce(A *Communicator) func(*testing.T) {
 	}
 }
 
+// panics reports whether f panics.
+func panics(f func()) (p bool) {
+	defer func() { p = recover() != nil }()
+	f()
+	return false
+}
+
+func TestCCount(t *testing.T) {
+	for _, n := range []int{0, 1, maxCount} {
+		if got := int(cCount(n)); got != n {
+			t.Errorf("cCount(%d) = %d", n, got)
+		}
+	}
+	// 1<<32 + 5 would wrap around to 5.
+	for _, n := range []int{maxCount + 1, 1 << 32, 1<<32 + 5} {
+		if !panics(func() { cCount(n) }) {
+			t.Errorf("cCount(%d) did not panic", n)
+		}
+	}
+}
+
 func TestMPI(t *testing.T) {
 	m, _ := Start()
 	defer m.Stop()
@@ -410,6 +431,31 @@ func TestMPI(t *testing.T) {
 			if err := self.Reduce(dest, orig, OpSum, 0); err == nil {
 				t.Errorf("Reduce with dest %d, orig %d: no error, dest = %v", n[0], n[1], dest)
 			}
+		}
+	})
+	A.Barrier()
+
+	t.Run("too many elements", func(t *testing.T) {
+		if m.WorldRank() != 0 {
+			return
+		}
+		// Never written to, so it takes address space but almost no memory.
+		big := make([]byte, maxCount+1)
+		for name, call := range map[string]func(){
+			"Send":         func() { self.Send(big, 0, 8) },
+			"RecvPrealloc": func() { self.RecvPrealloc(big, 0, 8) },
+			"Bcast":        func() { self.Bcast(big, 0) },
+			"Matched":      func() { new(MatchedMessage).RecvPrealloc(big) },
+		} {
+			if !panics(call) {
+				t.Errorf("%s: no panic", name)
+			}
+		}
+		if err := self.Reduce(big, big, OpBor, 0); err == nil {
+			t.Error("Reduce: no error")
+		}
+		if err := self.Allreduce(big, big, OpBor); err == nil {
+			t.Error("Allreduce: no error")
 		}
 	})
 	A.Barrier()
