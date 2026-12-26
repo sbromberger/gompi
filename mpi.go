@@ -84,6 +84,7 @@ static int getAttr(MPI_Comm comm, int key, intptr_t *val, int *found) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"unsafe"
@@ -139,7 +140,8 @@ func (m *MatchedMessage) Tag() int { return m.status.Tag() }
 // Error returns the error code from the probe that claimed this message.
 func (m *MatchedMessage) Error() int { return m.status.Error() }
 
-// Count returns the number of elements of type T in this message.
+// Count returns the number of elements of type T in this message, or -1 if the
+// message is not a whole number of them.
 func (m *MatchedMessage) Count[T goTypes]() int { return m.status.Count[T]() }
 
 // RecvPrealloc receives the claimed message into the pre-allocated slice buf.
@@ -150,10 +152,12 @@ func (m *MatchedMessage) RecvPrealloc[T goTypes](buf []T) Status {
 	return s
 }
 
-// Recv allocates and returns a slice containing the claimed message.
+// Recv allocates and returns a slice containing the claimed message. It panics
+// if the message is not a whole number of T, leaving it to be received as
+// another type.
 // This is a pointer receiver because MPI_Mrecv modifies the message handle.
 func (m *MatchedMessage) Recv[T goTypes]() ([]T, Status) {
-	buf := make([]T, m.Count[T]())
+	buf := makeBuf[T](m.status)
 	return buf, m.RecvPrealloc(buf)
 }
 
@@ -209,12 +213,25 @@ func (o *Communicator) Probe(source int, tag int) Status {
 	return s
 }
 
-// Count returns the number of elements of type T in the received message
-// described by this Status.
+// Count returns the number of elements of type T in the message described by
+// this Status, or -1 if the message is not a whole number of them.
 func (s Status) Count[T goTypes]() int {
 	var n C.int
 	C.MPI_Get_count(&s.mpiStatus, dataTypeOf[T](), &n)
+	if n == C.MPI_UNDEFINED {
+		return -1
+	}
 	return int(n)
+}
+
+// makeBuf allocates a slice to hold the message described by s. It panics if
+// the message is not a whole number of T.
+func makeBuf[T goTypes](s Status) []T {
+	n := s.Count[T]()
+	if n < 0 {
+		panic(fmt.Sprintf("mpi: message from rank %d with tag %d is not a whole number of %T", s.Source(), s.Tag(), *new(T)))
+	}
+	return make([]T, n)
 }
 
 // Error returns the error code associated with this Status.
@@ -246,12 +263,26 @@ func IsInitialized() bool {
 // create communicators. Only one MPI session may exist per process.
 type MPI struct{}
 
+// canStart returns an error if MPI is running or has been finalised.
+func canStart() error {
+	if IsInitialized() {
+		return errors.New("MPI is already initialized")
+	}
+	var fin C.int
+	C.MPI_Finalized(&fin)
+	if fin != 0 {
+		return errors.New("MPI has been finalized and cannot be started again in this process")
+	}
+	return nil
+}
+
 // Start initialises MPI and returns a session token. It returns an error if
-// MPI is already initialised. MPI's default error handler
+// MPI is already initialised, or was finalised earlier: MPI can be started only
+// once per process. MPI's default error handler
 // (MPI_ERRORS_ARE_FATAL) will abort the process on any subsequent MPI failure.
 func Start() (*MPI, error) {
-	if IsInitialized() {
-		return nil, fmt.Errorf("MPI is already initialized")
+	if err := canStart(); err != nil {
+		return nil, err
 	}
 	C.MPI_Init(nil, nil)
 	return &MPI{}, nil
@@ -259,14 +290,17 @@ func Start() (*MPI, error) {
 
 // StartThreaded initialises MPI with full thread support (MPI_THREAD_MULTIPLE)
 // and returns a session token. It returns an error if MPI is already
-// initialised or if the requested threading level is not available.
+// initialised, was finalised earlier, or does not offer that level. In the last
+// case MPI is finalised, so the process can exit cleanly but cannot fall back
+// to Start.
 func StartThreaded() (*MPI, error) {
-	if IsInitialized() {
-		return nil, fmt.Errorf("MPI is already initialized")
+	if err := canStart(); err != nil {
+		return nil, err
 	}
 	var x C.int
 	C.MPI_Init_thread(nil, nil, C.MPI_THREAD_MULTIPLE, &x)
 	if x != C.MPI_THREAD_MULTIPLE {
+		C.MPI_Finalize()
 		return nil, fmt.Errorf("MPI thread support %d unavailable (got %d)", C.MPI_THREAD_MULTIPLE, x)
 	}
 	return &MPI{}, nil
@@ -420,10 +454,10 @@ func (o *Communicator) RecvPrealloc[T goTypes](vals []T, fromID int, tag int) St
 }
 
 // Recv allocates and returns a slice received from processor fromID
-// with the given tag.
+// with the given tag. It panics if the message is not a whole number of T,
+// leaving it to be received as another type.
 func (o *Communicator) Recv[T goTypes](fromID int, tag int) ([]T, Status) {
-	l := o.Probe(fromID, tag).Count[T]()
-	buf := make([]T, l)
+	buf := makeBuf[T](o.Probe(fromID, tag))
 	status := o.RecvPrealloc(buf, fromID, tag)
 	return buf, status
 }

@@ -6,6 +6,7 @@ package mpi
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -362,12 +363,19 @@ func allreduce(A *Communicator) func(*testing.T) {
 	}
 }
 
-// panics reports whether f panics.
-func panics(f func()) (p bool) {
-	defer func() { p = recover() != nil }()
+// panicText returns what f panics with, as text, or "" if it does not panic.
+func panicText(f func()) (s string) {
+	defer func() {
+		if p := recover(); p != nil {
+			s = fmt.Sprint(p)
+		}
+	}()
 	f()
-	return false
+	return ""
 }
+
+// panics reports whether f panics.
+func panics(f func()) bool { return panicText(f) != "" }
 
 func TestCCount(t *testing.T) {
 	for _, n := range []int{0, 1, maxCount} {
@@ -380,6 +388,19 @@ func TestCCount(t *testing.T) {
 		if !panics(func() { cCount(n) }) {
 			t.Errorf("cCount(%d) did not panic", n)
 		}
+	}
+}
+
+// TestReduceDataTypes checks that only bytes change type in a reduction.
+func TestReduceDataTypes(t *testing.T) {
+	for i := range mpiDataTypes {
+		differs := mpiDataTypes[i] != reduceDataTypes[i]
+		if want := dataType(i) == dtByte; differs != want {
+			t.Errorf("dataType %d: differs = %t, want %t", i, differs, want)
+		}
+	}
+	if dt, _ := getDataTypeAndValidate[byte](OpSum); dt != reduceDataTypes[dtByte] {
+		t.Error("reductions do not use reduceDataTypes")
 	}
 }
 
@@ -636,6 +657,34 @@ func TestMPI(t *testing.T) {
 	})
 	A.Barrier()
 
+	t.Run("Recv of a partial element", func(t *testing.T) {
+		const want = "is not a whole number of int32"
+		switch A.Rank() {
+		case 0:
+			A.Send([]byte{1, 2, 3}, 1, 9)
+			A.Send([]byte{4, 5, 6}, 1, 9)
+		case 1:
+			if n := A.Probe(0, 9).Count[int32](); n != -1 {
+				t.Errorf("Count: got %d, want -1", n)
+			}
+			if msg := panicText(func() { A.Recv[int32](0, 9) }); !strings.Contains(msg, want) {
+				t.Errorf("Recv: panic text %q, want %q", msg, want)
+			}
+			// The message must still be there to receive.
+			if b, _ := A.Recv[byte](0, 9); !slicesEqual(b, []byte{1, 2, 3}) {
+				t.Errorf("Recv: got %v, want [1 2 3]", b)
+			}
+			m := A.Mprobe(0, 9)
+			if msg := panicText(func() { m.Recv[int32]() }); !strings.Contains(msg, want) {
+				t.Errorf("matched Recv: panic text %q, want %q", msg, want)
+			}
+			if b, _ := m.Recv[byte](); !slicesEqual(b, []byte{4, 5, 6}) {
+				t.Errorf("matched Recv: got %v, want [4 5 6]", b)
+			}
+		}
+	})
+	A.Barrier()
+
 	t.Run("Mrecv", func(t *testing.T) {
 		if A.Rank() == 0 {
 			s := []float64{1, 2, 3, 4}
@@ -652,4 +701,17 @@ func TestMPI(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRestart must stay last: MPI cannot be used in this process afterward.
+func TestRestart(t *testing.T) {
+	if m, err := Start(); err == nil { // TestMPI was filtered out
+		m.Stop()
+	}
+	if _, err := Start(); err == nil {
+		t.Error("Start after Stop: no error")
+	}
+	if _, err := StartThreaded(); err == nil {
+		t.Error("StartThreaded after Stop: no error")
+	}
 }

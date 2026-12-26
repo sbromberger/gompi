@@ -14,7 +14,7 @@ type dataType uint8
 
 const (
 	dtInt8         dataType = iota // MPI_INT8_T          → int8
-	dtByte                         // MPI_BYTE            → byte (uint8)
+	dtByte                         // MPI_BYTE            → byte (uint8); see reduceDataTypes
 	dtInt16                        // MPI_INT16_T         → int16
 	dtUint16                       // MPI_UINT16_T        → uint16
 	dtInt                          // MPI_INT32_T         → int32
@@ -52,6 +52,15 @@ var mpiDataTypes = [...]C.MPI_Datatype{
 	C.MPI_C_FLOAT_COMPLEX,
 	C.MPI_DOUBLE_COMPLEX,
 }
+
+// reduceDataTypes is mpiDataTypes for use in reductions. MPI defines only the
+// bitwise operations for MPI_BYTE, so bytes are reduced as MPI_UINT8_T.
+// Messages keep MPI_BYTE, to match other programs that send raw bytes.
+var reduceDataTypes = func() [len(mpiDataTypes)]C.MPI_Datatype {
+	d := mpiDataTypes
+	d[dtByte] = C.MPI_UINT8_T
+	return d
+}()
 
 type goTypes interface {
 	int8 | byte | int16 | uint16 | int32 | uint32 | int64 | uint64 | float32 | float64 | complex64 | complex128
@@ -117,10 +126,10 @@ func isValidDataTypeForOp[T goTypes](o Op) bool {
 	return isValidForOp(goDataType[T](), o)
 }
 
-// getDataTypeAndValidate returns the C.MPI_Datatype for T and whether op is
-// valid for that type. It calls goDataType once, avoiding the double type
+// getDataTypeAndValidate returns the C.MPI_Datatype for reducing T and whether
+// op is valid for that type. It calls goDataType once, avoiding the double type
 // dispatch that separate dataTypeOf + isValidDataTypeForOp calls would incur.
 func getDataTypeAndValidate[T goTypes](o Op) (C.MPI_Datatype, bool) {
 	dt := goDataType[T]()
-	return mpiDataTypes[dt], isValidForOp(dt, o)
+	return reduceDataTypes[dt], isValidForOp(dt, o)
 }
