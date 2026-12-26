@@ -1,6 +1,9 @@
 on: [push, pull_request]
 name: Test
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -8,16 +11,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Install Stable Go for Bootstrap
+    - name: Install Go
       uses: actions/setup-go@v6
       with:
-        go-version: 'stable'
-
-    - name: Download Go Tip
-      run: |
-        go install golang.org/dl/gotip@latest
-        gotip download
-        echo "$HOME/sdk/gotip/bin" >> $GITHUB_PATH
+        go-version-file: go.mod
 
     - name: Install OpenMPI
       run: sudo apt update && sudo apt install -y --no-install-recommends openmpi-bin libopenmpi-dev
@@ -27,3 +24,28 @@ jobs:
 
     - name: Test
       run: mpirun -n 4 --oversubscribe go test .
+
+  # Reports old and new speeds on the run's summary page. It needs no write
+  # access, so it is safe for pull requests from forks.
+  benchmark:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2 # the merge commit and its parents
+        persist-credentials: false
+
+    - name: Install Go
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+
+    - name: Install OpenMPI
+      run: sudo apt update && sudo apt install -y --no-install-recommends openmpi-bin libopenmpi-dev
+
+    - name: Compare benchmarks
+      shell: bash # sets pipefail, so that tee does not hide a failure
+      run: go run ./internal/benchcmp -base HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY" # HEAD^1 is the base branch
