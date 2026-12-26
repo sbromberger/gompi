@@ -6,6 +6,9 @@
 		"dockerfile": "Dockerfile"
 	},
 	"remoteUser": "vscode",
+	"mounts": [
+		"type=bind,source=${localEnv:HOME}/.config/golangci-lint/config.yml,target=/home/vscode/.golangci.yml,readonly"
+	],
 	"customizations": {
 		"vscode": {
 			"extensions": [

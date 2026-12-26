@@ -378,6 +378,42 @@ func TestMPI(t *testing.T) {
 	t.Run("Allreduce", allreduce(A))
 	A.Barrier()
 
+	t.Run("Reduce with nil dest off root", func(t *testing.T) {
+		for root := range A.Size() {
+			var dest []int64
+			if A.Rank() == root {
+				dest = make([]int64, 3)
+			}
+			if err := A.Reduce(dest, []int64{1, 2, 3}, OpSum, root); err != nil {
+				t.Errorf("root %d: unexpected error: %v", root, err)
+			}
+			if want := []int64{4, 8, 12}; A.Rank() == root && !slicesEqual(dest, want) {
+				t.Errorf("root %d: got %v, want %v", root, dest, want)
+			}
+		}
+	})
+	A.Barrier()
+
+	// A length error on one rank can leave the others waiting, so check it on a
+	// communicator that holds only rank 0. Every rank must help create it.
+	self := m.NewCommunicator([]int{0})
+	t.Run("mismatched lengths", func(t *testing.T) {
+		if m.WorldRank() != 0 {
+			return
+		}
+		backing := []int64{1, 777, 888, 999}
+		for _, n := range [][2]int{{4, 1}, {1, 4}, {0, 4}, {4, 0}} { // len(dest), len(orig)
+			dest, orig := make([]int64, n[0]), backing[:n[1]]
+			if err := self.Allreduce(dest, orig, OpSum); err == nil {
+				t.Errorf("Allreduce with dest %d, orig %d: no error, dest = %v", n[0], n[1], dest)
+			}
+			if err := self.Reduce(dest, orig, OpSum, 0); err == nil {
+				t.Errorf("Reduce with dest %d, orig %d: no error, dest = %v", n[0], n[1], dest)
+			}
+		}
+	})
+	A.Barrier()
+
 	t.Run("SendFloat64s/RecvFloat64s", func(t *testing.T) {
 		if A.Rank() == 0 {
 			s := []float64{123, 123, 123, 123}

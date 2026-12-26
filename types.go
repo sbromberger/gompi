@@ -101,7 +101,7 @@ func dataTypeOf[T goTypes]() C.MPI_Datatype {
 
 // isValidForOp reports whether op is valid for the given dataType.
 func isValidForOp(dt dataType, o Op) bool {
-	switch dt {
+	switch dt { //nolint:exhaustive // default is deliberate: every integer type supports every op
 	case dtFloat, dtDouble:
 		return o != OpLand && o != OpLor && o != OpLxor &&
 			o != OpBand && o != OpBor && o != OpBxor

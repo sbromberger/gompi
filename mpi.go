@@ -184,7 +184,7 @@ func (o *Communicator) MaxTag() (int, error) {
 // returns its status. The message is not consumed; use a Recv to read it.
 func (o *Communicator) Probe(source int, tag int) Status {
 	var s Status
-	C.MPI_Probe(C.int(source), C.int(tag), o.comm, &(s.mpiStatus))
+	C.MPI_Probe(C.int(source), C.int(tag), o.comm, &s.mpiStatus)
 	return s
 }
 
@@ -246,7 +246,7 @@ func StartThreaded() (*MPI, error) {
 	var x C.int
 	C.MPI_Init_thread(nil, nil, C.MPI_THREAD_MULTIPLE, &x)
 	if x != C.MPI_THREAD_MULTIPLE {
-		return nil, fmt.Errorf("MPI thread support %d unavailable (got %d).", C.MPI_THREAD_MULTIPLE, x)
+		return nil, fmt.Errorf("MPI thread support %d unavailable (got %d)", C.MPI_THREAD_MULTIPLE, x)
 	}
 	return &MPI{}, nil
 }
@@ -340,26 +340,42 @@ func (o *Communicator) Bcast[T goTypes](x []T, root int) {
 }
 
 // Reduce applies op to orig across all processes and writes the result
-// into dest on the root process. dest and orig must be different slices.
-// Returns an error if op is not valid for the data type.
+// into dest on the root process. orig must have the same length on every
+// process. dest is used only on root, where it must have the same length as
+// orig and be a different slice; other processes may pass nil.
+//
+// Returns an error if op is not valid for the data type, or if root's dest has
+// the wrong length. A process that returns an error takes no part in the
+// reduction, which can leave the others waiting for it.
 func (o *Communicator) Reduce[T goTypes](dest, orig []T, op Op, root int) error {
 	c_datatype, valid_for_op := getDataTypeAndValidate[T](op)
 	if !valid_for_op {
 		return fmt.Errorf("DataType %T cannot be used with Operation %v", *new(T), op)
 	}
-	C.MPI_Reduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(dest)), c_datatype, ops[op], C.int(root), o.comm)
+	// Rank is a cgo call, so make it only when the lengths differ.
+	if len(dest) != len(orig) && o.Rank() == root {
+		return fmt.Errorf("Reduce: dest has length %d, orig has length %d", len(dest), len(orig))
+	}
+	C.MPI_Reduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(orig)), c_datatype, ops[op], C.int(root), o.comm)
 	return nil
 }
 
 // Allreduce applies op to orig across all processes and writes the result
-// into dest on every process. dest and orig must be different slices.
-// Returns an error if op is not valid for the data type.
+// into dest on every process. dest and orig must be different slices of the
+// same length, and that length must be the same on every process.
+//
+// Returns an error if op is not valid for the data type, or if the lengths of
+// dest and orig differ. A process that returns an error takes no part in the
+// reduction, which can leave the others waiting for it.
 func (o *Communicator) Allreduce[T goTypes](dest, orig []T, op Op) error {
 	c_datatype, valid_for_op := getDataTypeAndValidate[T](op)
 	if !valid_for_op {
 		return fmt.Errorf("DataType %T cannot be used with Operation %v", *new(T), op)
 	}
-	C.MPI_Allreduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(dest)), c_datatype, ops[op], o.comm)
+	if len(dest) != len(orig) {
+		return fmt.Errorf("Allreduce: dest has length %d, orig has length %d", len(dest), len(orig))
+	}
+	C.MPI_Allreduce(unsafe.Pointer(unsafe.SliceData(orig)), unsafe.Pointer(unsafe.SliceData(dest)), C.int(len(orig)), c_datatype, ops[op], o.comm)
 	return nil
 }
 
@@ -372,7 +388,7 @@ func (o *Communicator) Send[T goTypes](vals []T, toID int, tag int) {
 // fromID with the given tag, and returns the resulting Status.
 func (o *Communicator) RecvPrealloc[T goTypes](vals []T, fromID int, tag int) Status {
 	status := Status{}
-	C.MPI_Recv(unsafe.Pointer(unsafe.SliceData(vals)), C.int(len(vals)), dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &(status.mpiStatus))
+	C.MPI_Recv(unsafe.Pointer(unsafe.SliceData(vals)), C.int(len(vals)), dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &status.mpiStatus)
 	return status
 }
 
@@ -394,7 +410,7 @@ func (o *Communicator) SendOne[T goTypes](v T, toID int, tag int) {
 func (o *Communicator) RecvOne[T goTypes](fromID, tag int) (T, Status) {
 	var v T
 	status := Status{}
-	C.MPI_Recv(unsafe.Pointer(&v), 1, dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &(status.mpiStatus))
+	C.MPI_Recv(unsafe.Pointer(&v), 1, dataTypeOf[T](), C.int(fromID), C.int(tag), o.comm, &status.mpiStatus)
 	return v, status
 }
 
@@ -405,6 +421,6 @@ func (o *Communicator) Iprobe(source, tag int) (bool, Status) {
 	var s Status
 	var b C.int
 
-	C.MPI_Iprobe(C.int(source), C.int(tag), o.comm, &b, &(s.mpiStatus))
+	C.MPI_Iprobe(C.int(source), C.int(tag), o.comm, &b, &s.mpiStatus)
 	return b == 1, s
 }
